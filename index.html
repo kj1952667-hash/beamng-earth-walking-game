@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#111820">
+<title>BEAMNG.EARTH | Walking Demo</title>
+<style>
+:root{color-scheme:dark;--panel:#141d27ef;--border:#354657;--text:#f1f5f8;--muted:#aab8c5;--blue:#247bb8}
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#101813;color:var(--text);font:14px Arial,sans-serif}
+#scene{position:absolute;inset:0;touch-action:none}#hud{position:absolute;z-index:2;top:10px;left:10px;right:10px;display:flex;align-items:flex-start;gap:8px;pointer-events:none}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:9px;padding:10px;pointer-events:auto}
+#title{font-weight:bold;letter-spacing:.3px}#readout{margin-left:auto;font:11px/1.5 ui-monospace,monospace;white-space:pre-line}
+#help{position:absolute;z-index:2;left:10px;top:82px;max-width:min(400px,calc(100vw - 20px));font-size:12px;line-height:1.45;color:var(--muted)}
+#status{position:absolute;z-index:2;left:10px;bottom:12px;max-width:min(600px,calc(100vw - 20px));font-size:12px;line-height:1.4}
+#controls{position:absolute;z-index:3;right:14px;bottom:18px;display:grid;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(2,48px);gap:5px;touch-action:none}
+button{border:1px solid #536576;border-radius:9px;background:#17232de8;color:#fff;font-size:17px;touch-action:none;user-select:none;-webkit-user-select:none}
+button:active,button.active{background:#38607b}#forward{grid-column:2}#left{grid-column:1;grid-row:2}#back{grid-column:2;grid-row:2}#right{grid-column:3;grid-row:2}
+#actions{position:absolute;z-index:3;left:10px;bottom:72px;display:flex;gap:7px;flex-wrap:wrap}
+#actions button{padding:9px 12px;font-size:12px}#actions .selected{background:var(--blue)}
+#message{position:absolute;z-index:4;left:50%;top:50%;transform:translate(-50%,-50%);padding:14px;background:#111820ee;border:1px solid var(--border);border-radius:10px;max-width:90vw;text-align:center}
+#crosshair{position:absolute;z-index:1;left:50%;top:50%;width:8px;height:8px;border:1px solid #ffffffa8;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}
+@media(max-width:600px){#help{top:78px;max-width:60vw}#readout{font-size:10px}#actions{bottom:132px}}
+</style>
+</head>
+<body>
+<div id="scene"></div><div id="crosshair"></div>
+<div id="hud"><div id="title" class="card">BEAMNG.EARTH · WALKING DEMO</div><div id="readout" class="card">Starting local 3D engine…</div></div>
+<div id="help" class="card">WASD / arrows to walk · drag to look · Shift to run · C to crouch<br>On iPhone, hold the direction pad and drag the view to look around.</div>
+<div id="actions"><button id="run">Run off</button><button id="crouch">Crouch off</button><button id="terrain">Load real DEM</button><button id="imagery">Load satellite image</button><button id="buildings">Load OSM buildings</button></div>
+<div id="controls"><button id="forward" aria-label="Forward">▲</button><button id="left" aria-label="Left">◀</button><button id="back" aria-label="Back">▼</button><button id="right" aria-label="Right">▶</button></div>
+<div id="status" class="card">Loading Three.js and Rapier physics from bundled local files…</div><div id="message" hidden></div>
+<script type="module">
+import * as THREE from "./vendor/three.module.js";
+import RAPIER from "./vendor/rapier.mjs";
+
+const START={lon:-2.72,lat:52.06}, ZOOM=15, R=6378137, E2=6.69437999014e-3;
+const $=id=>document.getElementById(id);
+let scene,camera,renderer,world,player,playerCollider,terrainBody,terrainCollider,terrainMesh,satelliteTexture,activeDEMGrid=null,groundHeight=0,gridN=65,halfSize=180;
+let yaw=0,pitch=-.12,run=false,crouch=false,ready=false,loadingBuildings=false;
+const keys=new Set(),blocks=[],material=new THREE.MeshStandardMaterial({color:0x85916b,roughness:1});
+
+function say(text){$("status").textContent=text}
+function geodetic(lon,lat,h=0){
+  const p=lat*Math.PI/180,l=lon*Math.PI/180,s=Math.sin(p),n=R/Math.sqrt(1-E2*s*s);
+  return[(n+h)*Math.cos(p)*Math.cos(l),(n+h)*Math.cos(p)*Math.sin(l),(n*(1-E2)+h)*s]
+}
+function fromECEF(x,y,z){
+  const l=Math.atan2(y,x),r=Math.hypot(x,y);let p=Math.atan2(z,r*(1-E2)),h=0;
+  for(let i=0;i<8;i++){const s=Math.sin(p),n=R/Math.sqrt(1-E2*s*s);h=r/Math.max(Math.cos(p),1e-10)-n;p=Math.atan2(z,r*(1-E2*n/(n+h)))}
+  return[l*180/Math.PI,p*180/Math.PI,h]
+}
+function local(lon,lat){
+  const mLat=111132.92-559.82*Math.cos(2*START.lat*Math.PI/180)+1.175*Math.cos(4*START.lat*Math.PI/180);
+  const mLon=111412.84*Math.cos(START.lat*Math.PI/180)-93.5*Math.cos(3*START.lat*Math.PI/180);
+  return[(lon-START.lon)*mLon,(lat-START.lat)*mLat]
+}
+function xyz(lon,lat,z){
+  const n=2**z,xt=(lon+180)/360*n,phi=lat*Math.PI/180,yt=(1-Math.asinh(Math.tan(phi))/Math.PI)/2*n;
+  return{x:Math.floor(xt),y:Math.floor(yt),px:(xt%1)*256,py:(yt%1)*256}
+}
+function terrainFunction(x,z){
+  const broad=7*Math.sin(x*.012)*Math.cos(z*.009)+3*Math.cos((x+z)*.025);
+  const ridge=4*Math.exp(-((z-35*Math.sin(x*.006))**2)/1900);
+  const hollow=-2*Math.exp(-((x+38)**2+(z-22)**2)/1100);
+  return broad+ridge+hollow;
+}
+function buildTerrain(grid){
+  if(terrainBody){world.removeRigidBody(terrainBody);terrainBody=null;terrainCollider=null}
+  if(terrainMesh){scene.remove(terrainMesh);terrainMesh.geometry.dispose()}
+  const verts=[],colors=[],indices=[],color=new THREE.Color();
+  for(let j=0;j<gridN;j++)for(let i=0;i<gridN;i++){
+    const x=-halfSize+2*halfSize*i/(gridN-1),z=-halfSize+2*halfSize*j/(gridN-1),h=grid?grid[j*gridN+i]-groundHeight:terrainFunction(x,z);
+    verts.push(x,h,z);
+    const shade=THREE.MathUtils.clamp(.42+h*.012,.26,.68);color.setRGB(shade*.75,shade,shade*.62);colors.push(color.r,color.g,color.b);
+    if(i<gridN-1&&j<gridN-1){const a=j*gridN+i,b=a+1,c=a+gridN,d=c+1;indices.push(a,c,b,b,c,d)}
+  }
+  const uvs=[];
+  const tile=xyz(START.lon,START.lat,ZOOM),metersPerPixel=2*Math.PI*R*Math.cos(START.lat*Math.PI/180)/(256*2**ZOOM),pixelSpan=halfSize/metersPerPixel;
+  for(let j=0;j<gridN;j++)for(let i=0;i<gridN;i++)uvs.push((tile.px-pixelSpan+2*pixelSpan*i/(gridN-1))/256,(tile.py-pixelSpan+2*pixelSpan*j/(gridN-1))/256);
+  const geo=new THREE.BufferGeometry();geo.setAttribute("position",new THREE.Float32BufferAttribute(verts,3));geo.setAttribute("color",new THREE.Float32BufferAttribute(colors,3));geo.setAttribute("uv",new THREE.Float32BufferAttribute(uvs,2));geo.setIndex(indices);geo.computeVertexNormals();
+  terrainMesh=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({color:satelliteTexture?0xffffff:0xffffff,map:satelliteTexture||null,vertexColors:!satelliteTexture,roughness:1}));terrainMesh.receiveShadow=true;scene.add(terrainMesh);
+  const body=world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
+  terrainBody=body;
+  terrainCollider=world.createCollider(RAPIER.ColliderDesc.trimesh(new Float32Array(verts),new Uint32Array(indices)).setFriction(1),body);
+}
+function initScene(){
+  scene=new THREE.Scene();scene.background=new THREE.Color(0x9dbbd1);scene.fog=new THREE.Fog(0x9dbbd1,260,850);
+  camera=new THREE.PerspectiveCamera(72,innerWidth/innerHeight,.1,1400);
+  renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:"high-performance"});renderer.setPixelRatio(Math.min(devicePixelRatio,1.7));renderer.setSize(innerWidth,innerHeight);renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFShadowMap;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1; $("scene").appendChild(renderer.domElement);
+  scene.add(new THREE.HemisphereLight(0xdceeff,0x59604b,2.1));
+  const sun=new THREE.DirectionalLight(0xfff0d7,2.5);sun.position.set(-80,160,40);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);scene.add(sun);
+  const sky=new THREE.Mesh(new THREE.SphereGeometry(900,24,16),new THREE.MeshBasicMaterial({color:0x92b5ca,side:THREE.BackSide}));scene.add(sky);
+  const horizon=new THREE.GridHelper(1200,120,0x66765a,0x77836a);horizon.position.y=-2;scene.add(horizon);
+}
+function addBuilding(x,z,width,depth,height,name="Mapped building"){
+  if(width<2||depth<2||height<2)return;
+  const geo=new THREE.BoxGeometry(width,height,depth);
+  const mesh=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({color:0xb8aa98,roughness:.92}));mesh.position.set(x,height/2,z);mesh.castShadow=true;mesh.receiveShadow=true;scene.add(mesh);
+  const rb=world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x,height/2,z));
+  const col=world.createCollider(RAPIER.ColliderDesc.cuboid(width/2,height/2,depth/2).setFriction(.8),rb);
+  blocks.push({mesh,rb,col,name});
+}
+function createDemoBlockout(){
+  const positions=[[0,69,14,12,8],[-37,-31,17,13,8],[-12,-38,12,17,6],[20,-36,20,12,10],[48,-25,14,18,7],[-48,1,18,14,8],[-17,4,13,15,12],[15,9,17,13,7],[44,12,17,12,9],[-38,39,14,17,6],[-8,40,19,12,8],[25,42,13,18,11]];
+  positions.forEach((v,i)=>addBuilding(...v,`Demo footprint ${i+1}`));
+  addRoad("north-south");addRoad("east-west");
+}
+function addRoad(axis){
+  const segments=96,width=axis==="north-south"?9:8,length=280,vertices=[],indices=[];
+  for(let i=0;i<=segments;i++){
+    const along=-length/2+length*i/segments;
+    for(const side of [-1,1]){
+      const x=axis==="north-south"?side*width/2:along,z=axis==="north-south"?along:side*width/2;
+      vertices.push(x,terrainFunction(x,z)+.12,z);
+    }
+    if(i<segments){const a=i*2;indices.push(a,a+2,a+1,a+1,a+2,a+3)}
+  }
+  const geo=new THREE.BufferGeometry();geo.setAttribute("position",new THREE.Float32BufferAttribute(vertices,3));geo.setIndex(indices);geo.computeVertexNormals();
+  const road=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({color:0x514f49,roughness:1,side:THREE.DoubleSide}));road.receiveShadow=true;scene.add(road);
+}
+function initPhysics(){
+  world=new RAPIER.World({x:0,y:-9.81,z:0});world.timestep=1/60;
+  buildTerrain(null);
+  const floorBody=world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0,-100,0));
+  world.createCollider(RAPIER.ColliderDesc.cuboid(2000,1,2000).setFriction(1),floorBody);
+  createDemoBlockout();
+  const body=world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0,3,95).setLinearDamping(.2).setAngularDamping(1).lockRotations().setCcdEnabled(true));
+  player=body;playerCollider=world.createCollider(RAPIER.ColliderDesc.capsule(.58,.34).setMass(78).setFriction(0).setRestitution(0),body);
+}
+function tileImage(url){
+  return new Promise((resolve,reject)=>{const image=new Image();image.crossOrigin="anonymous";image.onload=()=>resolve(image);image.onerror=()=>reject(Error("Tile image unavailable"));image.src=url})
+}
+async function loadRealTerrain(){
+  $("terrain").disabled=true;say("Requesting public Terrarium elevation tile…");
+  try{
+    const t=xyz(START.lon,START.lat,ZOOM),url=`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${ZOOM}/${t.x}/${t.y}.png`;
+    const image=await tileImage(url),canvas=document.createElement("canvas");canvas.width=256;canvas.height=256;
+    const ctx=canvas.getContext("2d",{willReadFrequently:true});ctx.drawImage(image,0,0);const data=ctx.getImageData(0,0,256,256).data;
+    const value=(px,py)=>{const ix=Math.max(0,Math.min(255,Math.round(px))),iy=Math.max(0,Math.min(255,Math.round(py))),k=(iy*256+ix)*4;return data[k]*256+data[k+1]+data[k+2]/256-32768};
+    const metersPerPixel=2*Math.PI*R*Math.cos(START.lat*Math.PI/180)/(256*2**ZOOM),scale=2*halfSize/metersPerPixel/(gridN-1);
+    groundHeight=value(t.px,t.py);const samples=new Float32Array(gridN*gridN);
+    for(let j=0;j<gridN;j++)for(let i=0;i<gridN;i++)samples[j*gridN+i]=value(t.px+(i-(gridN-1)/2)*scale,t.py+(j-(gridN-1)/2)*scale);
+    activeDEMGrid=samples;buildTerrain(activeDEMGrid);say(`Real public DEM loaded · origin elevation ${groundHeight.toFixed(1)} m. DEM resolution varies by source.`);
+    $("terrain").textContent="Reload real DEM";$("terrain").classList.add("selected");
+  }catch(e){say(`Real DEM unavailable (${e.message}). Procedural terrain remains active; network/DNS or CORS may block the elevation service.`)}
+  finally{$("terrain").disabled=false}
+}
+async function loadSatellite(){
+  $("imagery").disabled=true;say("Requesting satellite imagery tile…");
+  try{
+    const tile=xyz(START.lon,START.lat,ZOOM),url=`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${ZOOM}/${tile.y}/${tile.x}`;
+    const image=await tileImage(url),texture=new THREE.Texture(image);texture.colorSpace=THREE.SRGBColorSpace;texture.needsUpdate=true;satelliteTexture=texture;
+    buildTerrain(activeDEMGrid);
+    say("Satellite image loaded. Imagery source is © Esri; coverage and resolution vary.");
+    $("imagery").textContent="Reload satellite image";$("imagery").classList.add("selected");
+  }catch(e){say(`Satellite imagery unavailable (${e.message}). The local terrain remains playable; check network/DNS/CORS.`)}
+  finally{$("imagery").disabled=false}
+}
+function geoToWorld(lon,lat){const [e,n]=local(lon,lat);return[e,-n]}
+async function loadOSMBuildings(){
+  if(loadingBuildings)return;loadingBuildings=true;$("buildings").disabled=true;say("Requesting mapped building footprints near the start area…");
+  try{
+    const delta=.004;
+    const bbox=[START.lat-delta,START.lon-delta,START.lat+delta,START.lon+delta].join(",");
+    const query=`[out:json][timeout:20];way[building](${bbox});out body geom;`;
+    const response=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded;charset=UTF-8"},body:"data="+encodeURIComponent(query)});
+    if(!response.ok)throw Error(`Overpass HTTP ${response.status}`);
+    const data=await response.json();let added=0;
+    for(const way of data.elements||[]){
+      if(!way.geometry||way.geometry.length<4)continue;
+      const points=way.geometry.map(p=>geoToWorld(p.lon,p.lat)),xs=points.map(p=>p[0]),zs=points.map(p=>p[1]);
+      const minX=Math.min(...xs),maxX=Math.max(...xs),minZ=Math.min(...zs),maxZ=Math.max(...zs);
+      const width=maxX-minX,depth=maxZ-minZ;if(width<2||depth<2)continue;
+      const levels=Number(way.tags&&way.tags["building:levels"]);
+      const tagged=Number.parseFloat(way.tags&&way.tags.height);
+      const height=Number.isFinite(tagged)?tagged:Number.isFinite(levels)&&levels>0?levels*3:6;
+      const cx=(minX+maxX)/2,cz=(minZ+maxZ)/2;
+      addBuilding(cx,cz,width,depth,Math.max(3,Math.min(60,height)),`OSM building ${way.id}`);added++;
+    }
+    say(`${added} OSM building blockouts loaded. Mapped footprints/heights only; façades are not surveyed.`);
+  }catch(e){say(`OSM buildings unavailable (${e.message}). Demo blockouts stay active; building data requires reachable Overpass DNS/network.`)}
+  finally{loadingBuildings=false;$("buildings").disabled=false}
+}
+function updateReadout(){
+  const p=player.translation(),worldY=p.y+groundHeight;
+  const lon=START.lon+p.x/(111412.84*Math.cos(START.lat*Math.PI/180)),lat=START.lat-p.z/111132.92;
+  $("readout").textContent=`WGS84  ${lat.toFixed(6)}°, ${lon.toFixed(6)}°\nLocal ENU  E ${p.x.toFixed(1)}  N ${-p.z.toFixed(1)}  U ${worldY.toFixed(1)} m`;
+}
+function look(dx,dy){yaw-=dx*.003;pitch=Math.max(-1.3,Math.min(1.25,pitch-dy*.003))}
+function bindTouch(id,key){
+  const el=$(id),down=e=>{e.preventDefault();keys.add(key);el.classList.add("active");el.setPointerCapture(e.pointerId)},up=e=>{e.preventDefault();keys.delete(key);el.classList.remove("active")};
+  el.addEventListener("pointerdown",down);["pointerup","pointercancel","lostpointercapture"].forEach(t=>el.addEventListener(t,up));
+}
+function setCrouching(value){
+  crouch=value;
+  const at=player.translation(),velocity=player.linvel();
+  world.removeCollider(playerCollider,true);
+  playerCollider=world.createCollider(RAPIER.ColliderDesc.capsule(crouch?.24:.58,.34).setMass(78).setFriction(0).setRestitution(0),player);
+  player.setTranslation(at,true);player.setLinvel(velocity,true);
+  $("crouch").classList.toggle("selected",crouch);$("crouch").textContent=crouch?"Crouch on":"Crouch off";
+}
+function initInput(){
+  for(const [id,key] of [["forward","w"],["back","s"],["left","a"],["right","d"]])bindTouch(id,key);
+  $("run").onclick=()=>{$("run").classList.toggle("selected");run=$("run").classList.contains("selected");$("run").textContent=run?"Run on":"Run off"};
+  $("crouch").onclick=()=>setCrouching(!crouch);
+  $("terrain").onclick=loadRealTerrain;$("imagery").onclick=loadSatellite;$("buildings").onclick=loadOSMBuildings;
+  addEventListener("keydown",e=>{const k=e.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift","c"].includes(k)){keys.add(k);if(k==="shift")run=true;if(k==="c"&&!e.repeat)setCrouching(!crouch);e.preventDefault()}});
+  addEventListener("keyup",e=>{const k=e.key.toLowerCase();keys.delete(k);if(k==="shift")run=$("run").classList.contains("selected")});
+  addEventListener("blur",()=>keys.clear());
+  let pointer=null;
+  renderer.domElement.addEventListener("pointerdown",e=>{pointer={x:e.clientX,y:e.clientY,id:e.pointerId};renderer.domElement.setPointerCapture(e.pointerId)});
+  renderer.domElement.addEventListener("pointermove",e=>{if(pointer&&pointer.id===e.pointerId){look(e.clientX-pointer.x,e.clientY-pointer.y);pointer.x=e.clientX;pointer.y=e.clientY}});
+  const up=e=>{if(pointer&&pointer.id===e.pointerId)pointer=null};
+  renderer.domElement.addEventListener("pointerup",up);renderer.domElement.addEventListener("pointercancel",up);
+  addEventListener("resize",()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+}
+let last=performance.now(),accumulator=0;
+function frame(now){
+  requestAnimationFrame(frame);const dt=Math.min(.05,(now-last)/1000);last=now;
+  if(!ready)return;
+  accumulator+=dt;const p=player.translation(),velocity=player.linvel();
+  const forward=(keys.has("w")||keys.has("arrowup"))?1:0,back=(keys.has("s")||keys.has("arrowdown"))?1:0,left=(keys.has("a")||keys.has("arrowleft"))?1:0,right=(keys.has("d")||keys.has("arrowright"))?1:0;
+  const moveX=right-left,moveF=forward-back,speed=(run||keys.has("shift")?6.2:3.1)*(crouch?0.48:1),sin=Math.sin(yaw),cos=Math.cos(yaw);
+  const targetX=(moveX*cos-moveF*sin)*speed,targetZ=-(moveX*sin+moveF*cos)*speed;
+  player.setLinvel({x:THREE.MathUtils.damp(velocity.x,targetX,14,dt),y:velocity.y,z:THREE.MathUtils.damp(velocity.z,targetZ,14,dt)},true);
+  while(accumulator>=1/60){world.step();accumulator-=1/60}
+  const pp=player.translation(),eyeHeight=crouch?1.15:1.55;
+  camera.position.set(pp.x,pp.y+eyeHeight,pp.z);
+  camera.rotation.order="YXZ";camera.rotation.y=yaw;camera.rotation.x=pitch;
+  updateReadout();renderer.render(scene,camera);
+}
+async function start(){
+  initScene();say("Starting Rapier 3D physics…");await RAPIER.init();initPhysics();initInput();ready=true;
+  window.beamngDebug={position:()=>{const p=player.translation();return{x:p.x,y:p.y,z:p.z}},velocity:()=>player.linvel(),colliders:()=>blocks.length,physicsStep:()=>world.timestep,keys:()=>[...keys]};
+  $("message").hidden=true;say("Playable physics demo ready. Buildings are approximate blockouts, not surveyed façades. Load online DEM/OSM if your network permits.");
+  requestAnimationFrame(frame);
+}
+try{await start()}catch(e){console.error(e);$("message").hidden=false;$("message").textContent=`The local 3D engine could not start: ${e.message}`;say("Engine failed to start. See browser console for details.")}
+</script>
+</body>
+</html>
